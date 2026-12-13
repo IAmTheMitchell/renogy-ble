@@ -1,6 +1,18 @@
 # CHANGELOG
 
 
+## [2.13.0](https://github.com/IAmTheMitchell/renogy-ble/compare/v2.12.2...v2.13.0) (2026-12-13)
+
+
+### Features
+
+* add a Smart Shunt notification watchdog ([#222](https://github.com/IAmTheMitchell/renogy-ble/issues/222)) ([a0a397e](https://github.com/IAmTheMitchell/renogy-ble/commit/a0a397e9281ac5fe55198f97ccb58396a2b0a30c))
+
+
+### Documentation
+
+* add device owner support evidence guide ([#211](https://github.com/IAmTheMitchell/renogy-ble/issues/211)) ([bac51a5](https://github.com/IAmTheMitchell/renogy-ble/commit/bac51a573b9cfb2043f07d7c2185a066a9c5787f))
+
 ## [2.12.2](https://github.com/IAmTheMitchell/renogy-ble/compare/v2.12.1...v2.12.2) (2026-11-15)
 
 
