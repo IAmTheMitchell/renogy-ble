@@ -386,10 +386,20 @@ def test_energy_isolated_per_device_across_reads(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_subscription_reconnect_resets_buffer_and_ignores_old_callbacks(monkeypatch):
+@pytest.mark.parametrize(
+    ("notification_timeout", "has_disconnect_callback"),
+    [(None, True), (60, True), (60, False)],
+)
+def test_subscription_reconnect_resets_buffer_and_ignores_old_callbacks(
+    monkeypatch, notification_timeout, has_disconnect_callback
+):
     """A new connection cannot finish a partial frame from the disconnected one."""
 
     async def scenario():
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: clock() + advance)
         payload = _build_payload()
         first, second = _Transport((payload[:55],)), _Transport((payload[55:],))
         connections = []
@@ -406,11 +416,16 @@ def test_subscription_reconnect_resets_buffer_and_ignores_old_callbacks(monkeypa
             on_update=updates.append,
             on_error=errors.append,
             reconnect_delay=0,
+            notification_timeout=notification_timeout,
         )
         task = asyncio.create_task(sub.run())
         await asyncio.wait_for(first.started.wait(), 1)
         first.is_connected = False
-        connections[0]["disconnected_callback"](first)
+        if has_disconnect_callback:
+            connections[0]["disconnected_callback"](first)
+        if notification_timeout is not None:
+            # Let the watchdog become due before the session handles the disconnect.
+            advance += 61
         await asyncio.wait_for(second.started.wait(), 1)
         assert updates == []
         assert first.handler is not None
@@ -519,6 +534,132 @@ def test_subscription_reconnects_when_live_readings_stall(
 
         assert task.cancelled()
         second.disconnect.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_subscription_accepts_reading_before_watchdog_deadline(monkeypatch):
+    """Dispatching a timer early cannot discard an on-time reading."""
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        offset = 0.0
+        frozen_time = clock()
+        monkeypatch.setattr(
+            loop,
+            "time",
+            lambda: frozen_time if frozen_time is not None else clock() + offset,
+        )
+        monkeypatch.setattr(loop, "_clock_resolution", 0.01)
+
+        call_at = loop.call_at
+
+        def schedule(when, callback, *args, context=None):
+            handle = call_at(when, callback, *args, context=context)
+            if 0 < when - loop.time() < 0.0005:
+                # uvloop can return a plain Handle for a sub-millisecond delay.
+                return MagicMock(spec=asyncio.Handle, wraps=handle)
+            return handle
+
+        monkeypatch.setattr(loop, "call_at", schedule)
+        callback_errors = []
+        loop.set_exception_handler(
+            lambda _loop, context: callback_errors.append(context["exception"])
+        )
+        first, second = _Transport(), _Transport()
+        monkeypatch.setattr(
+            shunt_module, "establish_connection", AsyncMock(side_effect=(first, second))
+        )
+        monkeypatch.setattr(shunt_module, "clear_cache", AsyncMock(return_value=False))
+        updates, errors = [], []
+        sub = ShuntBleClient().subscribe(
+            resolve_device=_device,
+            on_update=updates.append,
+            on_error=errors.append,
+            reconnect_delay=0,
+            notification_timeout=60,
+        )
+        asyncio.create_task(sub.run())
+        try:
+            await asyncio.wait_for(first.started.wait(), 1)
+            assert first.handler is not None
+            loop.call_at(
+                frozen_time + 60.001, first.handler, 1, bytearray(_build_payload())
+            )
+            frozen_time += 59.9996
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert callback_errors == []
+            assert len(updates) == 1
+            first.stop_notify.assert_not_awaited()
+
+            offset = frozen_time + 61 - clock()
+            frozen_time = None
+            await asyncio.wait_for(second.started.wait(), 1)
+            assert len(errors) == 1
+            assert isinstance(errors[0], TimeoutError)
+        finally:
+            await sub.close()
+
+    asyncio.run(scenario())
+
+
+def test_subscription_close_does_not_wait_for_caller_after_watchdog_timeout(
+    monkeypatch,
+):
+    """Closing during expiry waits for run and transport cleanup to finish."""
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: clock() + advance)
+        transport = _Transport()
+        monkeypatch.setattr(
+            shunt_module, "establish_connection", AsyncMock(return_value=transport)
+        )
+        monkeypatch.setattr(shunt_module, "clear_cache", AsyncMock(return_value=False))
+        errors = []
+        sub = ShuntBleClient().subscribe(
+            resolve_device=_device,
+            on_update=MagicMock(),
+            on_error=errors.append,
+            notification_timeout=60,
+        )
+        run_finished = asyncio.Event()
+
+        async def caller():
+            try:
+                await sub.run()
+            finally:
+                run_finished.set()
+            await asyncio.Event().wait()
+
+        caller_task = asyncio.create_task(caller())
+        try:
+            await asyncio.wait_for(transport.started.wait(), 1)
+            closing = loop.create_future()
+            # Enter close after the watchdog fires, before the caller task
+            # resumes to handle the expiry.
+            loop.call_later(
+                61,
+                lambda: closing.set_result(
+                    asyncio.create_task(sub.close(), eager_start=True)
+                ),
+            )
+            advance += 62
+            close_task = await closing
+            await asyncio.wait_for(close_task, 1)
+            assert run_finished.is_set()
+            assert caller_task.cancelled()
+            transport.stop_notify.assert_awaited_once()
+            transport.disconnect.assert_awaited_once()
+            assert errors == []
+        finally:
+            caller_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller_task
 
     asyncio.run(scenario())
 

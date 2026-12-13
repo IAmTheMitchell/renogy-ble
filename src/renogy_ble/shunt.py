@@ -476,25 +476,49 @@ class ShuntSubscription:
             device.ble_device = refreshed
             self._rediscovery_pending.discard(device.address)
 
-        disconnected = asyncio.Event()
+        wakeup = asyncio.Event()
         connection = _ShuntConnection(cancel_timeout=owner._disconnect_timeout)
+        disconnected = False
         notify_requested = False
         accepting = True
         notification_timeout = self._notification_timeout
-        watchdog: asyncio.Timeout | None = None
+        timed_out = False
+        watchdog: asyncio.Handle | None = None
+        deadline: float | None = None
         loop = asyncio.get_running_loop()
+
+        def on_disconnect(_client: BleakClient) -> None:
+            nonlocal disconnected
+            disconnected = True
+            wakeup.set()
+
+        def expire_watchdog(expected_deadline: float) -> None:
+            nonlocal timed_out, watchdog
+            if disconnected:
+                return
+            # asyncio can dispatch timers up to one clock resolution early.
+            if loop.time() < expected_deadline:
+                watchdog = loop.call_at(
+                    expected_deadline, expire_watchdog, expected_deadline
+                )
+                return
+            timed_out = True
+            wakeup.set()
+
+        def arm_watchdog(start: float, timeout: float) -> None:
+            nonlocal deadline, watchdog
+            if watchdog is not None:
+                watchdog.cancel()
+            deadline = start + timeout
+            watchdog = loop.call_at(deadline, expire_watchdog, deadline)
 
         def notification_handler(
             _sender: BleakGATTCharacteristic | int | str, data: bytearray
         ) -> None:
-            if not accepting or self._closed:
+            if not accepting or self._closed or timed_out:
                 return
             received_at = loop.time()
-            if (
-                watchdog is not None
-                and (deadline := watchdog.when()) is not None
-                and received_at >= deadline
-            ):
+            if deadline is not None and received_at >= deadline:
                 return
             try:
                 readings = decoder.feed(data)
@@ -502,7 +526,7 @@ class ShuntSubscription:
                 self._report_error(exc)
                 return
             if readings and notification_timeout is not None and watchdog is not None:
-                watchdog.reschedule(received_at + notification_timeout)
+                arm_watchdog(received_at, notification_timeout)
             for reading in readings:
                 try:
                     self._on_update(reading)
@@ -513,33 +537,37 @@ class ShuntSubscription:
             client = await connection.connect(
                 device,
                 max_attempts=owner._max_attempts,
-                disconnected_callback=lambda _client: disconnected.set(),
+                disconnected_callback=on_disconnect,
             )
             # The connector reuses its callback while retrying. Disconnects from
             # failed attempts must not end the successfully established session.
-            disconnected.clear()
+            disconnected = False
+            wakeup.clear()
             notify_requested = True
             await client.start_notify(owner._notify_char_uuid, notification_handler)
-            try:
-                async with asyncio.timeout(notification_timeout) as watchdog:
-                    while (
-                        not self._closed
-                        and client.is_connected
-                        and not disconnected.is_set()
-                    ):
-                        try:
-                            await asyncio.wait_for(disconnected.wait(), 5.0)
-                        except TimeoutError:
-                            pass
-            except TimeoutError as exc:
-                raise TimeoutError(
-                    f"No valid Smart Shunt readings from {device.address} for "
-                    f"{notification_timeout} seconds"
-                ) from exc
+            if notification_timeout is not None:
+                arm_watchdog(loop.time(), notification_timeout)
+            while (
+                not (self._closed or disconnected or timed_out) and client.is_connected
+            ):
+                # Check the connection even if a backend misses its disconnect callback.
+                poll = loop.call_later(5.0, wakeup.set)
+                try:
+                    await wakeup.wait()
+                finally:
+                    poll.cancel()
+                wakeup.clear()
             if not self._closed:
+                if timed_out and client.is_connected:
+                    raise TimeoutError(
+                        f"No valid Smart Shunt readings from {device.address} for "
+                        f"{notification_timeout} seconds"
+                    )
                 raise BleakError(f"Smart Shunt {device.address} disconnected")
         finally:
             accepting = False
+            if watchdog is not None:
+                watchdog.cancel()
             decoder.reset_buffer()
             if (client := connection.client) is not None:
                 self._cleanup_task = asyncio.create_task(
