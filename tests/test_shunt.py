@@ -430,6 +430,110 @@ def test_subscription_reconnect_resets_buffer_and_ignores_old_callbacks(monkeypa
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("received_reading", [False, True])
+def test_subscription_reconnects_when_live_readings_stall(
+    monkeypatch, received_reading
+):
+    """Watchdog time covers live readings and leaves BLE setup its full retry window."""
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        advance = 0.0
+        monkeypatch.setattr(loop, "time", lambda: clock() + advance)
+        connecting, allow_connect = asyncio.Event(), asyncio.Event()
+        enabling, allow_notify = asyncio.Event(), asyncio.Event()
+
+        class SlowTransport(_Transport):
+            async def start_notify(self, _uuid, handler):
+                enabling.set()
+                await allow_notify.wait()
+                await super().start_notify(_uuid, handler)
+
+        payload = bytearray(_build_payload())
+        first, second = SlowTransport(), _Transport((payload,))
+        transports = iter((first, second))
+
+        async def connect(*_args, **_kwargs):
+            transport = next(transports)
+            if transport is first:
+                connecting.set()
+                await allow_connect.wait()
+            return transport
+
+        monkeypatch.setattr(shunt_module, "establish_connection", connect)
+        monkeypatch.setattr(shunt_module, "clear_cache", AsyncMock(return_value=False))
+        updates, errors = [], []
+        sub = ShuntBleClient().subscribe(
+            resolve_device=_device,
+            on_update=updates.append,
+            on_error=errors.append,
+            reconnect_delay=0,
+            notification_timeout=60,
+        )
+        task = asyncio.create_task(sub.run())
+        try:
+            await asyncio.wait_for(connecting.wait(), 1)
+            advance += 61
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert errors == []
+            allow_connect.set()
+
+            await asyncio.wait_for(enabling.wait(), 1)
+            advance += 61
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert errors == []
+            first.disconnect.assert_not_awaited()
+            allow_notify.set()
+
+            await asyncio.wait_for(first.started.wait(), 1)
+            assert first.handler is not None
+            if received_reading:
+                first.handler(1, payload)
+            advance += 45
+            if received_reading:
+                first.handler(1, payload)
+            first.handler(1, payload[:55])
+            advance += 16
+            if received_reading:
+                # Let the old deadline and any resulting cleanup run.
+                await asyncio.sleep(0.001)
+                first.stop_notify.assert_not_awaited()
+                assert errors == []
+                advance += 45
+
+            # A callback dispatched before asyncio processes the elapsed deadline
+            # cannot extend the session by completing a late reading.
+            first.handler(1, payload[55:])
+            assert len(updates) == (2 if received_reading else 0)
+            await asyncio.wait_for(second.started.wait(), 1)
+            first.stop_notify.assert_awaited_once()
+            first.disconnect.assert_awaited_once()
+            assert len(errors) == 1
+            assert isinstance(errors[0], TimeoutError)
+            assert len(updates) == (3 if received_reading else 1)
+        finally:
+            await sub.close()
+
+        assert task.cancelled()
+        second.disconnect.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_subscription_rejects_invalid_notification_timeout(timeout):
+    with pytest.raises(ValueError, match="notification_timeout"):
+        ShuntBleClient().subscribe(
+            resolve_device=_device,
+            on_update=MagicMock(),
+            on_error=MagicMock(),
+            notification_timeout=timeout,
+        )
+
+
 @pytest.mark.parametrize("cache_result", [True, False, RuntimeError("no BlueZ")])
 def test_subscription_cache_recovery(monkeypatch, cache_result):
     """Successful cache clears use a fresh handle; other backends still connect."""

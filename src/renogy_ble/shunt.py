@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import Any
@@ -281,6 +282,7 @@ class ShuntBleClient:
         on_error: Callable[[Exception], None],
         rediscover_device: Callable[[str], BLEDevice | None] | None = None,
         reconnect_delay: float = 10.0,
+        notification_timeout: float | None = None,
     ) -> ShuntSubscription:
         """Create a subscription; run its ``run()`` coroutine in the caller's task.
 
@@ -290,6 +292,10 @@ class ShuntBleClient:
         without it, BleakScanner performs discovery. Callbacks run synchronously on
         the event loop and must not block. Errors include connection, notification,
         unexpected disconnect, callback and cleanup failures. Retrying is automatic.
+        Set ``notification_timeout`` to a positive number of seconds to reconnect
+        after a period without a complete live reading. The timer starts after
+        notifications are enabled and is reset by every decoded live reading.
+        Expiry is reported as ``TimeoutError``. The default disables this timeout.
         """
         return ShuntSubscription(
             self,
@@ -298,6 +304,7 @@ class ShuntBleClient:
             on_error=on_error,
             rediscover_device=rediscover_device,
             reconnect_delay=reconnect_delay,
+            notification_timeout=notification_timeout,
         )
 
     async def read_device(self, device: RenogyBLEDevice) -> RenogyBleReadResult:
@@ -373,15 +380,21 @@ class ShuntSubscription:
         on_error: Callable[[Exception], None],
         rediscover_device: Callable[[str], BLEDevice | None] | None,
         reconnect_delay: float,
+        notification_timeout: float | None = None,
     ) -> None:
         if reconnect_delay < 0:
             raise ValueError("reconnect_delay must be non-negative")
+        if notification_timeout is not None and (
+            not math.isfinite(notification_timeout) or notification_timeout <= 0
+        ):
+            raise ValueError("notification_timeout must be finite and positive")
         self._owner = owner
         self._resolve_device = resolve_device
         self._on_update = on_update
         self._on_error = on_error
         self._rediscover_device = rediscover_device
         self._reconnect_delay = reconnect_delay
+        self._notification_timeout = notification_timeout
         self._closed = False
         self._started = False
         self._rediscovery_pending: set[str] = set()
@@ -467,17 +480,29 @@ class ShuntSubscription:
         connection = _ShuntConnection(cancel_timeout=owner._disconnect_timeout)
         notify_requested = False
         accepting = True
+        notification_timeout = self._notification_timeout
+        watchdog: asyncio.Timeout | None = None
+        loop = asyncio.get_running_loop()
 
         def notification_handler(
             _sender: BleakGATTCharacteristic | int | str, data: bytearray
         ) -> None:
             if not accepting or self._closed:
                 return
+            received_at = loop.time()
+            if (
+                watchdog is not None
+                and (deadline := watchdog.when()) is not None
+                and received_at >= deadline
+            ):
+                return
             try:
                 readings = decoder.feed(data)
             except Exception as exc:
                 self._report_error(exc)
                 return
+            if readings and notification_timeout is not None and watchdog is not None:
+                watchdog.reschedule(received_at + notification_timeout)
             for reading in readings:
                 try:
                     self._on_update(reading)
@@ -495,13 +520,22 @@ class ShuntSubscription:
             disconnected.clear()
             notify_requested = True
             await client.start_notify(owner._notify_char_uuid, notification_handler)
-            while (
-                not self._closed and client.is_connected and not disconnected.is_set()
-            ):
-                try:
-                    await asyncio.wait_for(disconnected.wait(), 5.0)
-                except TimeoutError:
-                    pass
+            try:
+                async with asyncio.timeout(notification_timeout) as watchdog:
+                    while (
+                        not self._closed
+                        and client.is_connected
+                        and not disconnected.is_set()
+                    ):
+                        try:
+                            await asyncio.wait_for(disconnected.wait(), 5.0)
+                        except TimeoutError:
+                            pass
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"No valid Smart Shunt readings from {device.address} for "
+                    f"{notification_timeout} seconds"
+                ) from exc
             if not self._closed:
                 raise BleakError(f"Smart Shunt {device.address} disconnected")
         finally:

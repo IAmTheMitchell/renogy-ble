@@ -66,7 +66,11 @@ nothing. When no cache clear has invalidated the handle, cache clearing failures
 fall back to it, as needed on other backends.
 Retries wait ten seconds by default. Unexpected disconnects, connection failures,
 notification failures, and cleanup failures reach `on_error`. Non-live data is
-ignored; sustained sessions impose no new notification inactivity deadline.
+ignored. The optional `notification_timeout` argument to `subscribe()` sets the
+maximum silence in seconds after notifications are enabled or after a complete live
+reading. Repeated readings still reset the timer. If the deadline expires, the
+library closes the connection, reports a `TimeoutError` to `on_error`, and retries
+through normal device resolution and backoff. Omit the argument to disable the timer.
 
 Do not run simultaneous reads or subscriptions for the same device on one client.
 Create a new subscription after closing the old one, reusing the client to retain
