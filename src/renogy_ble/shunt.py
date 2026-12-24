@@ -75,7 +75,7 @@ def parse_shunt_payload(payload: bytes) -> dict[str, Any] | None:
         else None
     )
     soc = _bytes_to_number(payload, 34, 2, scale=0.1, decimals=1)
-    battery_temp = _bytes_to_number(payload, 66, 2, scale=0.1, decimals=1)
+    battery_temp = _bytes_to_number(payload, 66, 2, signed=True, scale=0.1, decimals=1)
 
     if voltage is None or current is None or power is None:
         return None
@@ -85,7 +85,10 @@ def parse_shunt_payload(payload: bytes) -> dict[str, Any] | None:
         return None
     if abs(power) > 10000:
         return None
-    if battery_temp is not None and (battery_temp < -40 or battery_temp > 100):
+    # The missing-probe word 0xFFFF would otherwise decode to -0.1 °C.
+    if battery_temp is not None and (
+        battery_temp == -0.1 or not -40 <= battery_temp <= 100
+    ):
         battery_temp = None
     if soc is not None and (soc < 0 or soc > 200):
         soc = None

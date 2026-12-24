@@ -29,6 +29,7 @@ def _build_payload(
     current: float = -5.4,
     starter_voltage: float = 13.1,
     *,
+    temperature_word: int = 245,
     header: bytes = SHUNT_LIVE_HEADER,
     length: int = 110,
 ) -> bytes:
@@ -42,7 +43,7 @@ def _build_payload(
     if length >= 36:
         payload[34:36] = int(85.4 * 10).to_bytes(2, "big", signed=False)
     if length >= 68:
-        payload[66:68] = int(24.5 * 10).to_bytes(2, "big", signed=False)
+        payload[66:68] = temperature_word.to_bytes(2, "big")
     return bytes(payload)
 
 
@@ -60,6 +61,28 @@ def test_parse_shunt_payload_returns_expected_fields() -> None:
     assert data[KEY_SHUNT_DECODE_CONFIDENCE] == "live_header"
     assert data[KEY_SHUNT_READING_VERIFIED] is True
     assert data["battery_temperature"] == 24.5
+
+
+@pytest.mark.parametrize(
+    ("temperature_word", "expected"),
+    [
+        pytest.param(0x0000, 0.0, id="zero"),
+        pytest.param(0xFFC9, -5.5, id="negative"),
+        pytest.param(0xFFFF, None, id="missing-probe"),
+        pytest.param(0xFE70, -40.0, id="lower-limit"),
+        pytest.param(0x03E8, 100.0, id="upper-limit"),
+        pytest.param(0xFE6F, None, id="below-limit"),
+        pytest.param(0x03E9, None, id="above-limit"),
+    ],
+)
+def test_parse_shunt_probe_temperature(
+    temperature_word: int, expected: float | None
+) -> None:
+    """Decode signed tenths of a degree and omit unusable probe readings."""
+    data = parse_shunt_payload(_build_payload(temperature_word=temperature_word))
+
+    assert data is not None
+    assert data["battery_temperature"] == expected
 
 
 def test_parse_shunt_payload_rejects_non_live_header() -> None:
@@ -99,7 +122,7 @@ def test_parse_shunt_payload_accepts_short_live_frame() -> None:
 @pytest.mark.parametrize("split", range(1, 110))
 def test_decoder_reassembles_every_split(split):
     """All frame/header boundaries, including the reported 55/55 split, work."""
-    payload = _build_payload()
+    payload = _build_payload(temperature_word=0xFFC9)
     decoder = ShuntNotificationDecoder()
     assert decoder.feed(payload[:split]) == []
     readings = decoder.feed(payload[split:])
@@ -107,6 +130,7 @@ def test_decoder_reassembles_every_split(split):
     assert readings[0]["shunt_voltage"] == 13.2
     assert readings[0]["shunt_current"] == -5.4
     assert readings[0]["shunt_soc"] == 85.4
+    assert readings[0]["battery_temperature"] == -5.5
     assert readings[0]["raw_payload"] == payload.hex()
     assert readings[0]["raw_words"] == [
         int.from_bytes(payload[i : i + 2], "big") for i in range(0, 110, 2)

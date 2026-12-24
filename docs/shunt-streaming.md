@@ -7,7 +7,7 @@ readings. An observed `61d2` prefix is skipped while locating the live header.
 Coalesced notifications deliver each complete frame in order. Retained partial
 data is bounded by the configured frame length and discarded on reconnect.
 
-Readings include the existing `shunt_*`, temperature, starter voltage,
+Readings include the existing `shunt_*`, `battery_temperature`, starter voltage,
 `reading_verified`, `decode_confidence`, `raw_payload` (normalized frame hex),
 `raw_words` (big-endian 16-bit words), and cumulative energy fields. There is no
 known frame checksum; decoding retains the existing header and plausibility
@@ -15,6 +15,10 @@ checks. Energy is integrated in kWh using the current sample's power and a
 monotonic timestamp. Non-positive intervals and intervals of ten hours or more
 are ignored. Each device has independent totals, retained across connections and
 subscriptions on the same client. Persistence/restoration belongs to the caller.
+
+`battery_temperature` is the probe reading in degrees Celsius with 0.1 °C
+resolution. It is `None` when the field is absent, the probe word is `0xFFFF`, or
+the decoded temperature is outside −40 to 100 °C.
 
 ```python
 import asyncio
