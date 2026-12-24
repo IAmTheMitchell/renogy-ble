@@ -1,6 +1,13 @@
 # CHANGELOG
 
 
+## [2.13.1](https://github.com/IAmTheMitchell/renogy-ble/compare/v2.13.0...v2.13.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* decode signed Smart Shunt probe temperatures ([#223](https://github.com/IAmTheMitchell/renogy-ble/issues/223)) (@IAmTheMitchell) ([c753053](https://github.com/IAmTheMitchell/renogy-ble/commit/c7530535ab6b01f3be4dd7f86e8461108b5e75e9))
+
 ## [2.13.0](https://github.com/IAmTheMitchell/renogy-ble/compare/v2.12.2...v2.13.0) (2026-12-13)
 
 
